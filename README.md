@@ -139,7 +139,7 @@ acme.sh 自带 200+ 家 dnsapi（名字见 [dnsapi 目录](https://github.com/ac
 | `-p, --provider NAME` | DNS 服务商，见上表 |
 | `-e, --email ADDR` | 管理员邮箱 |
 | `-o, --cert-dir DIR` | 证书输出目录 |
-| `-k, --keylength LEN` | `ec-256`（默认）/ `ec-384` / `2048` / `4096` |
+| `-k, --keylength LEN` | `ec-384`（默认）/ `2048` / `3072` / `4096` / `8192` / `ec-521`；`ec-256` 已被 acme.sh 弃用，仅配合 `-f` 可用 |
 | `-c, --reload-cmd CMD` | 证书更新后执行的命令，如 `"nginx -s reload"` |
 | `--ca NAME` | `letsencrypt`（默认）/ `zerossl` / `sslcom` / `google` |
 | `-s, --staging` | 用 Let's Encrypt 测试环境（不占限额、证书不受信任，仅本次生效、不写入配置） |

@@ -12,7 +12,7 @@
 # shellcheck disable=SC2086,SC2015,SC1090,SC2181
 
 SCRIPT_NAME="acme_cert.sh"
-SCRIPT_VERSION="2.2.2"
+SCRIPT_VERSION="2.2.3"
 # 提示用户"怎么再跑一次"时用的写法：按当前实际调用路径给出
 case "${0:-}" in
     */*) SCRIPT_CMD="${0}" ;;
@@ -64,7 +64,7 @@ PROVIDER=""
 EMAIL=""
 CERT_DIR=""
 RELOAD_CMD=""
-KEYLEN="ec-256"
+KEYLEN="ec-384"
 CA="letsencrypt"
 STAGING="0"
 
@@ -72,6 +72,15 @@ OPT_EMAIL=""
 OPT_CERT_DIR=""
 OPT_RELOAD_CMD=""
 OPT_KEYLEN=""
+# acme.sh 3.1.9（2026-12）起 ec-256 不再推荐：issue 时必须额外给 --force，
+# 续期则自动换成 ec-384。这里同步改成默认 ec-384，ec-256 仅在显式 -f 时放行。
+DEPRECATED_KEYLENS="ec-256 prime256v1 secp256r1 P-256"
+is_deprecated_keylen() {
+    case " $DEPRECATED_KEYLENS " in
+        *" $1 "*) return 0 ;;
+    esac
+    return 1
+}
 OPT_CA=""
 OPT_STAGING="0"
 
@@ -891,9 +900,11 @@ wizard() {
     fi
 
     if [ "$mode" = "edit" ]; then
-        ask_value "密钥类型 ec-256/ec-384/2048/4096" "$KEYLEN"
+        ask_value "密钥类型 ec-384(推荐)/ec-256(已弃用)/2048/3072/4096/ec-521" "$KEYLEN"
         case "$REPLY_VAL" in
-            ec-256|ec-384|2048|4096) KEYLEN="$REPLY_VAL" ;;
+            ec-384|2048|3072|4096|ec-521) KEYLEN="$REPLY_VAL" ;;
+            ec-256) KEYLEN="$REPLY_VAL"
+                warn "ec-256 已被 acme.sh 弃用，签发了要用 -f 强制；建议 ec-384" ;;
             *) warn "无效密钥类型，保持 $KEYLEN" ;;
         esac
         ask_value "CA letsencrypt/zerossl/sslcom/google" "$CA"
@@ -1093,12 +1104,22 @@ ensure_config() {
         [ -z "$CERT_DIR" ] && die "未配置证书目录"
     fi
 
-    [ -z "$KEYLEN" ] && KEYLEN="ec-256"
+    [ -z "$KEYLEN" ] && KEYLEN="ec-384"
     [ -z "$CA" ] && CA="letsencrypt"
+
+    # 旧配置里存的 ec-256（老版本的默认值）在 acme.sh 3.1.9 下签发会直接报错，
+    # 续期也会被自动换成 ec-384，这里统一升级并写回配置。
+    KEYLEN_UPGRADED=0
+    if [ -z "$OPT_KEYLEN" ] && is_deprecated_keylen "$KEYLEN"; then
+        warn "密钥类型 $KEYLEN 已被 acme.sh 弃用（Let's Encrypt 建议 ec-384），已自动改用 ec-384"
+        KEYLEN="ec-384"
+        KEYLEN_UPGRADED=1
+    fi
 
     # 首次运行（或本次用参数补齐了配置）时落盘，下次直接复用
     if [ ! -f "$CONF_FILE" ] \
         || [ -n "$OPT_PROVIDER$OPT_EMAIL$OPT_CERT_DIR$OPT_RELOAD_CMD$OPT_KEYLEN$OPT_CA" ] \
+        || [ "$KEYLEN_UPGRADED" = "1" ] \
         || [ ${#CRED_PAIRS[@]} -gt 0 ]; then
         save_conf
         ok "配置已保存: $CONF_FILE"
@@ -1319,6 +1340,12 @@ issue_group() {
     for w in $group; do
         args+=(-d "$w")
     done
+    if is_deprecated_keylen "$KEYLEN" && [ "$FORCE" != "1" ]; then
+        err "acme.sh 3.1.9 起 $KEYLEN 已不再推荐（Let's Encrypt 建议 ec-384），必须显式 --force 才会签发"
+        err "改用 ec-384: $SCRIPT_CMD --keylength ec-384"
+        err "坚持 $KEYLEN: $SCRIPT_CMD -f（会同时跳过未到期检查，注意 CA 频率限制）"
+        return 1
+    fi
     args+=(--keylength "$KEYLEN")
     [ "$FORCE" = "1" ] && args+=(--force)
 
@@ -1381,6 +1408,8 @@ renew_group() {
     gp="$(group_provider "$group")"
     export_creds "$gp"
     args=(--renew -d "$main")
+    is_deprecated_keylen "$KEYLEN" && \
+        warn "acme.sh 会把 $KEYLEN 证书在续期时自动换成 ec-384（要固定 ec-256 需在签发时 --force）"
     case "$KEYLEN" in ec-*) args+=(--ecc) ;; esac
     [ "$FORCE" = "1" ] && args+=(--force)
     [ "$gp" = "manual" ] && args+=(--yes-I-know-dns-manual-mode-enough-go-ahead-please)
@@ -1896,7 +1925,8 @@ ${BOLD}选项${NC}
                         cloudns porkbun manual
   -e, --email ADDR      管理员邮箱
   -o, --cert-dir DIR    证书输出目录（默认 /root/cert，非 root 为 \$HOME/cert）
-  -k, --keylength LEN   密钥类型: ec-256(默认) / ec-384 / 2048 / 4096
+  -k, --keylength LEN   密钥类型: ec-384(默认) / 2048 / 3072 / 4096 / 8192 / ec-521
+                        ec-256 已被 acme.sh 弃用，仅配合 -f 可用
   -c, --reload-cmd CMD  证书更新后执行的命令，如 "nginx -s reload"
       --ca NAME         CA: letsencrypt(默认) / zerossl / sslcom / google
   -s, --staging         使用 Let's Encrypt 测试环境（不计入限额，证书不受信任）
@@ -2011,11 +2041,13 @@ parse_args() {
                 [ $# -ge 2 ] || die "$1 缺少参数"
                 OPT_CERT_DIR="$2"
                 shift ;;
-            -k|--keylength)
+            -k|--keylength|--keylen)
                 [ $# -ge 2 ] || die "$1 缺少参数"
                 case "$2" in
-                    ec-256|ec-384|2048|4096) OPT_KEYLEN="$2" ;;
-                    *) die "不支持的密钥类型: $2（可选 ec-256/ec-384/2048/4096）" ;;
+                    ec-384|ec-521|2048|3072|4096|8192) OPT_KEYLEN="$2" ;;
+                    ec-256) OPT_KEYLEN="$2"
+                        warn "ec-256 已被 acme.sh 弃用，签发时会要求 --force；建议 ec-384" ;;
+                    *) die "不支持的密钥类型: $2（可选 ec-384/ec-256/2048/3072/4096/8192/ec-521）" ;;
                 esac
                 shift ;;
             -c|--reload-cmd)
